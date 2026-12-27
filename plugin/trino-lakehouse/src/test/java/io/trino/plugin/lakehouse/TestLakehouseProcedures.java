@@ -47,6 +47,8 @@ final class TestLakehouseProcedures
 
             assertUpdate("ALTER TABLE " + table.getName() + " EXECUTE optimize (sorted_by => ARRAY['id'])");
             assertUpdate("ALTER TABLE " + table.getName() + " EXECUTE \"OPTIMIZE\" (\"SORTED_BY\" => ARRAY['id'])");
+
+            assertUpdate("ALTER TABLE " + table.getName() + " EXECUTE optimize (remove_dangling_deletes => true)");
         }
     }
 
@@ -61,6 +63,7 @@ final class TestLakehouseProcedures
 
             assertQueryFails(session, "ALTER TABLE " + table.getName() + " EXECUTE optimize (sorted_by => ARRAY['id'])", "sorted_by option not supported for HIVE tables: OPTIMIZE");
             assertQueryFails(session, "ALTER TABLE " + table.getName() + " EXECUTE \"OPTIMIZE\" (\"SORTED_BY\" => ARRAY['id'])", "sorted_by option not supported for HIVE tables: OPTIMIZE");
+            assertQueryFails(session, "ALTER TABLE " + table.getName() + " EXECUTE optimize (remove_dangling_deletes => true)", "remove_dangling_deletes option not supported for HIVE tables: OPTIMIZE");
         }
     }
 
@@ -73,6 +76,7 @@ final class TestLakehouseProcedures
 
             assertQueryFails("ALTER TABLE " + table.getName() + " EXECUTE optimize (sorted_by => ARRAY['id'])", "sorted_by option not supported for DELTA tables: OPTIMIZE");
             assertQueryFails("ALTER TABLE " + table.getName() + " EXECUTE \"OPTIMIZE\" (\"SORTED_BY\" => ARRAY['id'])", "sorted_by option not supported for DELTA tables: OPTIMIZE");
+            assertQueryFails("ALTER TABLE " + table.getName() + " EXECUTE optimize (remove_dangling_deletes => true)", "remove_dangling_deletes option not supported for DELTA tables: OPTIMIZE");
         }
     }
 

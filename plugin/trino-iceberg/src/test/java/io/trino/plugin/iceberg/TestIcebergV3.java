@@ -34,9 +34,12 @@ import io.trino.testing.QueryRunner;
 import io.trino.testing.sql.TestTable;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataFile;
+import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileFormat;
+import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.PartitionData;
 import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.RowDelta;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.SchemaParser;
 import org.apache.iceberg.Snapshot;
@@ -86,6 +89,7 @@ import static io.trino.plugin.iceberg.IcebergTestUtils.getFileSystemFactory;
 import static io.trino.plugin.iceberg.IcebergTestUtils.getHiveMetastore;
 import static io.trino.plugin.iceberg.IcebergTestUtils.getParquetFileMetadata;
 import static io.trino.plugin.iceberg.IcebergTestUtils.getTrinoCatalog;
+import static io.trino.plugin.iceberg.util.EncryptedFileTestUtils.writePlaintextDeletionVectors;
 import static io.trino.plugin.iceberg.util.EqualityDeleteUtils.writeEqualityDeleteForTable;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.testing.TestingNames.randomNameSuffix;
@@ -1801,6 +1805,54 @@ public class TestIcebergV3
             // remains since all data files were dropped instead of getting a full-coverage deletion vector
             assertThat(query("SELECT count_if(file_format <> 'PUFFIN') > 0, count_if(file_format = 'PUFFIN') > 0 FROM \"" + table.getName() + "$files\" WHERE content = 1"))
                     .matches("VALUES (true, false)");
+        }
+    }
+
+    @Test
+    void testOptimizeKeepsDanglingDeletionVectorSharingPuffinFileWithLiveOne()
+            throws Exception
+    {
+        try (TestTable table = newTrinoTable("test_optimize_dangling_dv_", "(id INTEGER) WITH (format_version = 3)")) {
+            String tableName = table.getName();
+            assertUpdate("INSERT INTO " + tableName + " VALUES 1, 2", 2);
+            assertUpdate("INSERT INTO " + tableName + " VALUES 3, 4", 2);
+            assertUpdate("INSERT INTO " + tableName + " VALUES 5, 6", 2);
+            String removedDataFile = (String) computeScalar("SELECT \"$path\" FROM " + tableName + " WHERE id = 1");
+            String otherRemovedDataFile = (String) computeScalar("SELECT \"$path\" FROM " + tableName + " WHERE id = 5");
+            String liveDataFile = (String) computeScalar("SELECT \"$path\" FROM " + tableName + " WHERE id = 3");
+
+            // Iceberg removes a deletion vector together with its data file. A dangling one is left when the data file
+            // is removed first and the writer of the deletion vector does not check that the data file still exists.
+            Table icebergTable = loadTable(tableName);
+            List<DeleteFile> deletionVectors = writePlaintextDeletionVectors(icebergTable, ImmutableMap.of(removedDataFile, new long[] {0}, liveDataFile, new long[] {0}));
+            DeleteFile separateDeletionVector = getOnlyElement(writePlaintextDeletionVectors(icebergTable, ImmutableMap.of(otherRemovedDataFile, new long[] {0})));
+            icebergTable.newDelete().deleteFile(removedDataFile).deleteFile(otherRemovedDataFile).commit();
+            RowDelta rowDelta = icebergTable.newRowDelta();
+            deletionVectors.forEach(rowDelta::addDeletes);
+            rowDelta.addDeletes(separateDeletionVector).commit();
+            assertThat(query("SELECT count(*), count(DISTINCT file_path) FROM \"" + tableName + "$files\" WHERE content = 1"))
+                    .matches("VALUES (BIGINT '3', BIGINT '2')");
+            assertThat(query("SELECT * FROM " + tableName)).matches("VALUES 4");
+
+            // The predicate matches no data file, so the one with the live deletion vector is not rewritten
+            assertUpdate(
+                    "ALTER TABLE " + tableName + " EXECUTE OPTIMIZE (remove_dangling_deletes => true) WHERE \"$path\" = '" + removedDataFile + "'",
+                    "VALUES ('rewritten_data_files_count', 0), ('removed_delete_files_count', 1), ('added_data_files_count', 0)");
+            assertThat(computeActual("SELECT referenced_data_file FROM \"" + tableName + "$files\" WHERE content = 1").getOnlyColumnAsSet())
+                    .containsExactlyInAnyOrder(removedDataFile, liveDataFile);
+            // The commit rewrites the manifest that also lists the deletion vectors it keeps
+            icebergTable.refresh();
+            ManifestFile deleteManifest = getOnlyElement(icebergTable.currentSnapshot().deleteManifests(icebergTable.io()));
+            assertThat(deleteManifest.deletedFilesCount()).isEqualTo(1);
+            assertThat(deleteManifest.existingFilesCount()).isEqualTo(2);
+            assertThat(query("SELECT * FROM " + tableName)).matches("VALUES 4");
+
+            assertUpdate("INSERT INTO " + tableName + " VALUES 7", 1);
+            assertUpdate(
+                    Session.builder(getSession()).setCatalogSessionProperty(ICEBERG_CATALOG, "expire_snapshots_min_retention", "0s").build(),
+                    "ALTER TABLE " + tableName + " EXECUTE EXPIRE_SNAPSHOTS (retention_threshold => '0s')");
+            assertThat(query("SELECT count(*) FROM \"" + tableName + "$snapshots\"")).matches("VALUES BIGINT '1'");
+            assertThat(query("SELECT * FROM " + tableName)).matches("VALUES 4, 7");
         }
     }
 

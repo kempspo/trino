@@ -37,7 +37,8 @@ public record IcebergOptimizeHandle(
         int sortOrderId,
         IcebergFileFormat fileFormat,
         Map<String, String> tableStorageProperties,
-        DataSize maxScannedFileSize)
+        DataSize maxScannedFileSize,
+        boolean removeDanglingDeletes)
         implements IcebergProcedureHandle
 {
     public IcebergOptimizeHandle

@@ -2159,7 +2159,7 @@ public abstract class BaseIcebergMaterializedViewTest
         return (long) computeScalar(format("SELECT snapshot_id FROM \"%s$snapshots\" ORDER BY committed_at DESC FETCH FIRST 1 ROW WITH TIES", tableName));
     }
 
-    private void assertFreshness(String viewName, String expected)
+    protected void assertFreshness(String viewName, String expected)
     {
         assertThat((String) computeScalar("SELECT freshness FROM system.metadata.materialized_views WHERE catalog_name = CURRENT_CATALOG AND schema_name = CURRENT_SCHEMA AND name = '" + viewName + "'")).isEqualTo(expected);
     }

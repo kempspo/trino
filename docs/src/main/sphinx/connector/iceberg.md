@@ -978,6 +978,26 @@ the table's configured sort order:
 ALTER TABLE test_table EXECUTE optimize (sorted_by => ARRAY['order_date'])
 ```
 
+Use the `remove_dangling_deletes` parameter to also remove delete files that no
+longer apply to any data file in the table, which `optimize` can otherwise leave
+behind. The parameter defaults to `false`:
+
+```sql
+ALTER TABLE test_table EXECUTE optimize (remove_dangling_deletes => true)
+```
+
+The removal covers the whole table, even if the statement has a `WHERE` clause.
+It runs after data files are rewritten, or on its own if there is nothing to
+rewrite, and creates an additional snapshot if it removes any delete files.
+Removed delete files are included in `removed_delete_files_count`.
+
+If the removal fails after data files were rewritten, the failure is only logged,
+the statement succeeds, and `removed_delete_files_count` does not include any
+dangling delete files. If no data files were rewritten, a failed removal causes
+the statement to fail. Any concurrent commit that changes the current snapshot
+interrupts the removal, which is retried only once, so it can often fail on
+tables with constant writes.
+
 You can use a `WHERE` clause with the columns used to partition the table
 to filter which partitions are optimized:
 

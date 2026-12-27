@@ -25,6 +25,7 @@ import java.util.List;
 import static io.trino.plugin.base.session.PropertyMetadataUtil.dataSizeProperty;
 import static io.trino.plugin.iceberg.procedure.IcebergTableProcedureId.OPTIMIZE;
 import static io.trino.spi.connector.TableProcedureExecutionMode.distributedWithFilteringAndRepartitioning;
+import static io.trino.spi.session.PropertyMetadata.booleanProperty;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 
 public class OptimizeTableProcedure
@@ -50,6 +51,11 @@ public class OptimizeTableProcedure
                                 null,
                                 false,
                                 value -> (List<?>) value,
-                                value -> value)));
+                                value -> value),
+                        booleanProperty(
+                                "remove_dangling_deletes",
+                                "When true, also removes delete files that no longer apply to any data file in the table",
+                                false,
+                                false)));
     }
 }

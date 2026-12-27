@@ -26,6 +26,7 @@ import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.plugin.base.session.PropertyMetadataUtil.dataSizeProperty;
 import static io.trino.plugin.iceberg.procedure.IcebergTableProcedureId.OPTIMIZE;
 import static io.trino.spi.connector.TableProcedureExecutionMode.distributedWithFilteringAndRepartitioning;
+import static io.trino.spi.session.PropertyMetadata.booleanProperty;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 
 public class OptimizeTableProcedure
@@ -52,6 +53,11 @@ public class OptimizeTableProcedure
                                 false,
                                 value -> (List<?>) value,
                                 value -> value))
+                        .add(booleanProperty(
+                                "remove_dangling_deletes",
+                                "When true, also removes delete files that no longer apply to any data file in the table",
+                                false,
+                                false))
                         .build());
     }
 }

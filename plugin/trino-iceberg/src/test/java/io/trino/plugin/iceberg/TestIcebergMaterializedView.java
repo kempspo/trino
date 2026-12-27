@@ -13,6 +13,7 @@
  */
 package io.trino.plugin.iceberg;
 
+import com.google.common.collect.Maps;
 import io.airlift.slice.Slice;
 import io.trino.Session;
 import io.trino.metastore.HiveMetastore;
@@ -29,6 +30,8 @@ import io.trino.sql.tree.ExplainType;
 import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.services.junit.SequentialMethods;
+import org.apache.iceberg.AppendFiles;
+import org.apache.iceberg.BaseTable;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -38,14 +41,22 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import static io.trino.block.BlockAssertions.createIntsBlock;
 import static io.trino.plugin.base.util.Closables.closeAllSuppress;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_COMMIT_ERROR;
+import static io.trino.plugin.iceberg.IcebergMaterializedViewSummary.DEPENDS_ON_NON_DETERMINISTIC_FUNCTIONS;
+import static io.trino.plugin.iceberg.IcebergMaterializedViewSummary.DEPENDS_ON_TABLES;
+import static io.trino.plugin.iceberg.IcebergMaterializedViewSummary.DEPENDS_ON_TABLE_FUNCTIONS;
+import static io.trino.plugin.iceberg.IcebergMaterializedViewSummary.TRINO_QUERY_START_TIME;
 import static io.trino.plugin.iceberg.IcebergQueryRunner.ICEBERG_CATALOG;
 import static io.trino.plugin.iceberg.IcebergTestUtils.SESSION;
 import static io.trino.plugin.iceberg.IcebergTestUtils.getConnectorService;
+import static io.trino.plugin.iceberg.IcebergTestUtils.getFileSystemFactory;
 import static io.trino.plugin.iceberg.IcebergTestUtils.getHiveMetastore;
+import static io.trino.plugin.iceberg.IcebergTestUtils.loadTable;
+import static io.trino.plugin.iceberg.util.EqualityDeleteUtils.writeEqualityDeleteForTable;
 import static io.trino.spi.RefreshType.INCREMENTAL;
 import static io.trino.spi.connector.RetryMode.NO_RETRIES;
 import static io.trino.testing.DataProviders.cartesianProduct;
@@ -188,6 +199,54 @@ public class TestIcebergMaterializedView
     private Object[][] testConcurrentIncrementalRefreshDataProvider()
     {
         return cartesianProduct(trueFalse(), trueFalse());
+    }
+
+    @Test
+    public void testOptimizeRemoveDanglingDeletesPreservesDependencyMetadata()
+            throws Exception
+    {
+        String sourceTable = "test_optimize_dangling_deletes_source_" + randomNameSuffix();
+        String viewName = "test_optimize_dangling_deletes_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE " + sourceTable + " AS SELECT 1 AS id", 1);
+        // Without an explicit codec, the storage table has an empty codec property, which the Iceberg writer used for the delete rejects
+        assertUpdate("CREATE MATERIALIZED VIEW " + viewName + " WITH (compression_codec = 'ZSTD') AS SELECT * FROM " + sourceTable);
+        try {
+            assertUpdate("REFRESH MATERIALIZED VIEW " + viewName, 1);
+
+            BaseTable storageTable = loadTable(viewName + "$materialized_view_storage", metastore, getFileSystemFactory(getQueryRunner()), "hive", "tpch");
+            Map<String, String> dependencies = Maps.filterKeys(
+                    storageTable.currentSnapshot().summary(),
+                    Set.of(DEPENDS_ON_TABLES, DEPENDS_ON_TABLE_FUNCTIONS, DEPENDS_ON_NON_DETERMINISTIC_FUNCTIONS, TRINO_QUERY_START_TIME)::contains);
+            assertThat(dependencies).hasSize(4);
+
+            // No data file contains the deleted value, so the delete does not apply to any of them
+            writeEqualityDeleteForTable(storageTable, getFileSystemFactory(getQueryRunner()), Optional.empty(), Optional.empty(), Map.of("id", 100), Optional.empty());
+            // The snapshot with the delete has no dependency metadata, so add another one that has it
+            AppendFiles emptyAppend = storageTable.newFastAppend();
+            dependencies.forEach(emptyAppend::set);
+            emptyAppend.commit();
+            assertFreshness(viewName, "FRESH");
+            assertThat(query("SELECT * FROM " + viewName)).matches("VALUES 1");
+
+            assertUpdate(
+                    "ALTER MATERIALIZED VIEW " + viewName + " EXECUTE OPTIMIZE (remove_dangling_deletes => true)",
+                    "VALUES ('rewritten_data_files_count', 0), ('removed_delete_files_count', 1), ('added_data_files_count', 0)");
+
+            assertThat(computeScalar("SELECT count(*) FROM \"" + viewName + "$files\" WHERE content != 0")).isEqualTo(0L);
+            storageTable.refresh();
+            assertThat(storageTable.currentSnapshot().summary()).containsAllEntriesOf(dependencies);
+            assertFreshness(viewName, "FRESH");
+            assertThat(query("SELECT * FROM " + viewName)).matches("VALUES 1");
+
+            // The next refresh is still incremental
+            assertUpdate("INSERT INTO " + sourceTable + " VALUES 2", 1);
+            assertUpdate("REFRESH MATERIALIZED VIEW " + viewName, 1);
+            assertThat(query("SELECT * FROM " + viewName)).matches("VALUES 1, 2");
+        }
+        finally {
+            assertUpdate("DROP MATERIALIZED VIEW " + viewName);
+            assertUpdate("DROP TABLE " + sourceTable);
+        }
     }
 
     @Test

@@ -416,6 +416,7 @@ import static io.trino.plugin.iceberg.procedure.IcebergTableProcedureId.ROLLBACK
 import static io.trino.plugin.iceberg.procedure.MigrationUtils.addFiles;
 import static io.trino.plugin.iceberg.procedure.MigrationUtils.addFilesFromTable;
 import static io.trino.plugin.iceberg.procedure.OptimizeManifests.optimizeManifests;
+import static io.trino.plugin.iceberg.procedure.RemoveDanglingDeletes.removeDanglingDeletes;
 import static io.trino.plugin.iceberg.procedure.RemoveOrphanFiles.removeOrphanFiles;
 import static io.trino.plugin.iceberg.util.SystemTableUtil.getAllPartitionFields;
 import static io.trino.spi.StandardErrorCode.COLUMN_ALREADY_EXISTS;
@@ -1992,6 +1993,7 @@ public class IcebergMetadata
             Map<String, Object> executeProperties)
     {
         DataSize maxScannedFileSize = (DataSize) executeProperties.get("file_size_threshold");
+        boolean removeDanglingDeletes = (boolean) executeProperties.get("remove_dangling_deletes");
         int specId = tableHandle.getSpecId().orElseThrow(() -> new VerifyException("Partition spec missing in the table handle"));
 
         String tableSchemaJson = tableHandle.getTableSchemaJson();
@@ -2032,7 +2034,8 @@ public class IcebergMetadata
                         sortInfo.sortOrderId(),
                         getFileFormat(tableHandle.getStorageProperties()),
                         tableHandle.getStorageProperties(),
-                        maxScannedFileSize),
+                        maxScannedFileSize,
+                        removeDanglingDeletes),
                 tableHandle.getTableLocation()));
     }
 
@@ -2385,7 +2388,22 @@ public class IcebergMetadata
 
         if (optimizeHandle.snapshotId().isEmpty() || (scannedDataFiles.isEmpty() && fullyAppliedDeleteFiles.isEmpty() && newFiles.isEmpty())) {
             // Either the table is empty, or the table scan turned out to be empty, nothing to commit
-            return new OptimizeResult(0L, 0L, 0L).toMap();
+            long removedDanglingDeleteFiles = 0;
+            if (optimizeHandle.removeDanglingDeletes()) {
+                try {
+                    removedDanglingDeleteFiles = removeDanglingDeletes(writeTable, session, icebergScanExecutor);
+                }
+                catch (NotFoundException e) {
+                    throw new TrinoException(ICEBERG_INVALID_METADATA, e);
+                }
+                catch (UnsupportedOperationException e) {
+                    throw new TrinoException(NOT_SUPPORTED, format("Failed to remove dangling delete files: %s", requireNonNullElse(e.getMessage(), e)), e);
+                }
+                catch (UncheckedIOException | ValidationException | CommitFailedException | CommitStateUnknownException | RESTException e) {
+                    throw new TrinoException(ICEBERG_COMMIT_ERROR, format("Failed to remove dangling delete files: %s", requireNonNullElse(e.getMessage(), e)), e);
+                }
+            }
+            return new OptimizeResult(0L, removedDanglingDeleteFiles, 0L).toMap();
         }
 
         RewriteFiles rewriteFiles = transaction.newRewrite();
@@ -2407,9 +2425,20 @@ public class IcebergMetadata
                 commitUpdate(transaction.updateStatistics()
                         .setStatistics(newStatsFile), "update table statistics during optimize"));
 
+        BaseTable table = writeTable;
         commitWriteTransaction(transaction, "optimize");
 
-        return new OptimizeResult(scannedDataFiles.size(), fullyAppliedDeleteFiles.size(), newFiles.size()).toMap();
+        long removedDeleteFiles = fullyAppliedDeleteFiles.size();
+        if (optimizeHandle.removeDanglingDeletes()) {
+            try {
+                removedDeleteFiles += removeDanglingDeletes(table, session, icebergScanExecutor);
+            }
+            catch (RuntimeException e) {
+                // The rewrite is already committed, so failing here would report a successful rewrite as failed
+                log.warn(e, "Failed to remove dangling delete files from table %s after optimize", table.name());
+            }
+        }
+        return new OptimizeResult(scannedDataFiles.size(), removedDeleteFiles, newFiles.size()).toMap();
     }
 
     private record OptimizeResult(long rewrittenDataFiles, long removedDeleteFiles, long addedDataFiles)

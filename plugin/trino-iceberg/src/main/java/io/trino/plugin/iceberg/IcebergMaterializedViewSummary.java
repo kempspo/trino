@@ -60,6 +60,20 @@ public final class IcebergMaterializedViewSummary
         snapshotUpdate.validateWith(new DependencySummaryAncestryValidator(snapshotUpdate));
     }
 
+    /**
+     * Copies the materialized view dependency summary properties of the given snapshot onto the snapshot update.
+     * The update must only commit on top of that snapshot. Otherwise, use {@link #carryForwardMaterializedViewDependencies}.
+     */
+    public static void copyMaterializedViewDependencies(Snapshot snapshot, SnapshotUpdate<?> snapshotUpdate)
+    {
+        for (String key : DEPENDENCY_SUMMARY_PROPERTIES) {
+            String value = snapshot.summary().get(key);
+            if (value != null) {
+                snapshotUpdate.set(key, value);
+            }
+        }
+    }
+
     private static final class DependencySummaryAncestryValidator
             implements SnapshotAncestryValidator
     {

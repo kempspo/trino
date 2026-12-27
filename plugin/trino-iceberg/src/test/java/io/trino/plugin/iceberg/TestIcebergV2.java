@@ -86,6 +86,7 @@ import org.junit.jupiter.api.TestInstance;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.time.ZonedDateTime;
@@ -98,6 +99,7 @@ import java.util.UUID;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -108,6 +110,7 @@ import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Iterables.getOnlyElement;
+import static com.google.common.reflect.Reflection.newProxy;
 import static com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
 import static io.trino.plugin.iceberg.IcebergQueryRunner.ICEBERG_CATALOG;
 import static io.trino.plugin.iceberg.IcebergTestUtils.FILE_IO_FACTORY;
@@ -117,6 +120,7 @@ import static io.trino.plugin.iceberg.IcebergTestUtils.getHiveMetastore;
 import static io.trino.plugin.iceberg.IcebergTestUtils.getMetadataFileAndUpdatedMillis;
 import static io.trino.plugin.iceberg.IcebergTestUtils.getParquetFileMetadata;
 import static io.trino.plugin.iceberg.IcebergTestUtils.getTrinoCatalog;
+import static io.trino.plugin.iceberg.procedure.RemoveDanglingDeletes.removeDanglingDeletes;
 import static io.trino.plugin.iceberg.util.EqualityDeleteUtils.writeEqualityDeleteForTable;
 import static io.trino.plugin.iceberg.util.EqualityDeleteUtils.writeEqualityDeleteForTableWithSchema;
 import static io.trino.spi.StandardErrorCode.CONSTRAINT_VIOLATION;
@@ -1248,6 +1252,187 @@ public class TestIcebergV2
             assertThat(query("SELECT * FROM " + testTable.getName()))
                     .matches("SELECT * FROM nation WHERE regionkey != 1");
         }
+    }
+
+    @Test
+    public void testOptimizeRemoveDanglingDeletes()
+            throws Exception
+    {
+        try (TestTable testTable = newTrinoTable("test_optimize_dangling_deletes_", "(id INTEGER, part VARCHAR) WITH (partitioning = ARRAY['part'])")) {
+            String tableName = testTable.getName();
+            assertUpdate("INSERT INTO " + tableName + " VALUES (1, 'a')", 1);
+            // Dangling, because an equality delete does not apply to data files that were added after it
+            writeEqualityDeleteForId2(tableName, Optional.of("b"));
+            String danglingDelete = getOnlyElement(getDeleteFiles(tableName));
+            assertUpdate("INSERT INTO " + tableName + " VALUES (2, 'b'), (3, 'b')", 2);
+            assertThat(query("SELECT * FROM " + tableName)).matches("VALUES (1, VARCHAR 'a'), (2, VARCHAR 'b'), (3, VARCHAR 'b')");
+            writeEqualityDeleteForId2(tableName, Optional.of("b"));
+            List<String> liveDelete = getDeleteFiles(tableName).stream()
+                    .filter(file -> !file.equals(danglingDelete))
+                    .collect(toImmutableList());
+            assertThat(liveDelete).hasSize(1);
+            assertThat(query("SELECT * FROM " + tableName)).matches("VALUES (1, VARCHAR 'a'), (3, VARCHAR 'b')");
+            List<String> initialFiles = getActiveFiles(tableName);
+
+            // Dangling deletes are kept by default
+            long snapshotId = loadTable(tableName).currentSnapshot().snapshotId();
+            assertUpdate(
+                    "ALTER TABLE " + tableName + " EXECUTE OPTIMIZE WHERE part = 'a'",
+                    "VALUES ('rewritten_data_files_count', 0), ('removed_delete_files_count', 0), ('added_data_files_count', 0)");
+            assertThat(loadTable(tableName).currentSnapshot().snapshotId()).isEqualTo(snapshotId);
+            assertThat(getDeleteFiles(tableName)).hasSize(2);
+
+            // The predicate keeps partition b from being rewritten, but does not limit the removal of dangling deletes
+            assertUpdate(
+                    "ALTER TABLE " + tableName + " EXECUTE OPTIMIZE (remove_dangling_deletes => true) WHERE part = 'a'",
+                    "VALUES ('rewritten_data_files_count', 0), ('removed_delete_files_count', 1), ('added_data_files_count', 0)");
+            assertThat(query("SELECT * FROM " + tableName)).matches("VALUES (1, VARCHAR 'a'), (3, VARCHAR 'b')");
+            assertEqualsIgnoreOrder(getActiveFiles(tableName), initialFiles);
+            assertThat(getDeleteFiles(tableName)).isEqualTo(liveDelete);
+
+            // Dangling deletes are also removed after another partition is rewritten
+            writeEqualityDeleteForId2(tableName, Optional.of("d"));
+            assertUpdate("INSERT INTO " + tableName + " VALUES (4, 'c')", 1);
+            assertUpdate("INSERT INTO " + tableName + " VALUES (5, 'c')", 1);
+            assertUpdate(
+                    Session.builder(getSession())
+                            .setSystemProperty("task_min_writer_count", "1")
+                            .build(),
+                    "ALTER TABLE " + tableName + " EXECUTE OPTIMIZE (remove_dangling_deletes => true) WHERE part = 'c'",
+                    "VALUES ('rewritten_data_files_count', 2), ('removed_delete_files_count', 1), ('added_data_files_count', 1)");
+            assertThat(query("SELECT * FROM " + tableName)).matches("VALUES (1, VARCHAR 'a'), (3, VARCHAR 'b'), (4, VARCHAR 'c'), (5, VARCHAR 'c')");
+            assertThat(getActiveFiles(tableName)).hasSize(3).containsAll(initialFiles);
+            assertThat(getDeleteFiles(tableName)).isEqualTo(liveDelete);
+
+            // Nothing is committed when there is nothing to remove
+            snapshotId = loadTable(tableName).currentSnapshot().snapshotId();
+            assertUpdate(
+                    "ALTER TABLE " + tableName + " EXECUTE OPTIMIZE (remove_dangling_deletes => true) WHERE part = 'a'",
+                    "VALUES ('rewritten_data_files_count', 0), ('removed_delete_files_count', 0), ('added_data_files_count', 0)");
+            assertThat(loadTable(tableName).currentSnapshot().snapshotId()).isEqualTo(snapshotId);
+        }
+    }
+
+    @Test
+    public void testOptimizeRemoveDanglingDeletesKeepsGlobalEqualityDeleteWhileNeeded()
+            throws Exception
+    {
+        try (TestTable testTable = newTrinoTable("test_optimize_dangling_eq_deletes_", "(id INTEGER, part VARCHAR) WITH (partitioning = ARRAY['part'])")) {
+            String tableName = testTable.getName();
+            assertUpdate("INSERT INTO " + tableName + " VALUES (1, 'a'), (2, 'b'), (3, 'b'), (2, 'c'), (4, 'c')", 5);
+
+            // An equality delete written with an unpartitioned spec applies to all partitions
+            assertUpdate("ALTER TABLE " + tableName + " SET PROPERTIES partitioning = DEFAULT");
+            assertThat(loadTable(tableName).spec().isUnpartitioned()).isTrue();
+            writeEqualityDeleteForId2(tableName, Optional.empty());
+            List<String> globalDelete = getDeleteFiles(tableName);
+            assertThat(globalDelete).hasSize(1);
+            assertUpdate("ALTER TABLE " + tableName + " SET PROPERTIES partitioning = ARRAY['part']");
+            assertThat(query("SELECT * FROM " + tableName)).matches("VALUES (1, VARCHAR 'a'), (3, VARCHAR 'b'), (4, VARCHAR 'c')");
+
+            // Partition c still needs the delete
+            assertUpdate(
+                    "ALTER TABLE " + tableName + " EXECUTE OPTIMIZE (remove_dangling_deletes => true) WHERE part = 'b'",
+                    "VALUES ('rewritten_data_files_count', 1), ('removed_delete_files_count', 0), ('added_data_files_count', 1)");
+            assertThat(query("SELECT * FROM " + tableName)).matches("VALUES (1, VARCHAR 'a'), (3, VARCHAR 'b'), (4, VARCHAR 'c')");
+            assertThat(getDeleteFiles(tableName)).isEqualTo(globalDelete);
+
+            assertUpdate(
+                    "ALTER TABLE " + tableName + " EXECUTE OPTIMIZE (remove_dangling_deletes => true) WHERE part = 'c'",
+                    "VALUES ('rewritten_data_files_count', 1), ('removed_delete_files_count', 1), ('added_data_files_count', 1)");
+            assertThat(query("SELECT * FROM " + tableName)).matches("VALUES (1, VARCHAR 'a'), (3, VARCHAR 'b'), (4, VARCHAR 'c')");
+            assertThat(getDeleteFiles(tableName)).isEmpty();
+        }
+    }
+
+    @Test
+    public void testOptimizeRemovesDanglingPositionDeletesWithPathPredicate()
+    {
+        try (TestTable testTable = newTrinoTable("test_optimize_dangling_position_deletes_", "(id INTEGER, part VARCHAR) WITH (partitioning = ARRAY['part'])")) {
+            String tableName = testTable.getName();
+            assertUpdate("INSERT INTO " + tableName + " VALUES (1, 'a'), (2, 'a'), (3, 'b'), (4, 'b')", 4);
+            assertUpdate("DELETE FROM " + tableName + " WHERE id IN (1, 3)", 2);
+            assertThat(getDeleteFiles(tableName)).hasSize(2);
+            String liveDelete = (String) computeScalar("SELECT file_path FROM \"" + tableName + "$files\" WHERE content = " + POSITION_DELETES.id() + " AND partition.part = 'b'");
+
+            // With a predicate on $path, OPTIMIZE itself does not remove the position deletes of the files it rewrites
+            String rewrittenFile = (String) computeScalar("SELECT \"$path\" FROM " + tableName + " WHERE id = 2");
+            assertUpdate(
+                    "ALTER TABLE " + tableName + " EXECUTE OPTIMIZE (remove_dangling_deletes => true) WHERE \"$path\" = '" + rewrittenFile + "'",
+                    "VALUES ('rewritten_data_files_count', 1), ('removed_delete_files_count', 1), ('added_data_files_count', 1)");
+
+            assertThat(query("SELECT * FROM " + tableName)).matches("VALUES (2, VARCHAR 'a'), (4, VARCHAR 'b')");
+            assertThat(getDeleteFiles(tableName)).containsExactly(liveDelete);
+        }
+    }
+
+    @Test
+    public void testRemoveDanglingDeletesWhenConcurrentCommitMakesDeleteLive()
+            throws Exception
+    {
+        try (TestTable testTable = newTrinoTable("test_remove_dangling_deletes_", "(id INTEGER, part VARCHAR) WITH (partitioning = ARRAY['part'])")) {
+            String tableName = testTable.getName();
+            assertUpdate("INSERT INTO " + tableName + " VALUES (1, 'a')", 1);
+            assertUpdate("INSERT INTO " + tableName + " VALUES (2, 'b')", 1);
+            String dataFile = (String) computeScalar("SELECT \"$path\" FROM " + tableName + " WHERE id = 2");
+            writeEqualityDeleteForId2(tableName, Optional.of("b"));
+            long liveDeleteSnapshotId = loadTable(tableName).currentSnapshot().snapshotId();
+            loadTable(tableName).newDelete().deleteFile(dataFile).commit();
+            List<String> deleteFiles = getDeleteFiles(tableName);
+            assertThat(deleteFiles).hasSize(1);
+
+            // Restores the data file that the delete applies to, after the delete was found to be dangling
+            BaseTable table = loadTable(tableName);
+            AtomicInteger commitAttempts = new AtomicInteger();
+            TableOperations operations = runBeforeFirstCommit(
+                    table.operations(),
+                    commitAttempts,
+                    () -> loadTable(tableName).manageSnapshots().rollbackTo(liveDeleteSnapshotId).commit());
+            long removedDeleteFiles = removeDanglingDeletes(new BaseTable(operations, table.name()), SESSION, newDirectExecutorService());
+
+            assertThat(query("SELECT * FROM " + tableName)).matches("VALUES (1, VARCHAR 'a')");
+            assertThat(removedDeleteFiles).isEqualTo(0);
+            assertThat(commitAttempts).hasValue(1);
+            assertThat(loadTable(tableName).currentSnapshot().snapshotId()).isEqualTo(liveDeleteSnapshotId);
+            assertThat(getDeleteFiles(tableName)).isEqualTo(deleteFiles);
+        }
+    }
+
+    @Test
+    public void testRemoveDanglingDeletesRetriesAfterConcurrentCommit()
+            throws Exception
+    {
+        // Without Iceberg's own retries, the conflict surfaces as CommitFailedException instead of ValidationException
+        try (TestTable testTable = newTrinoTable("test_remove_dangling_deletes_", "(id INTEGER, part VARCHAR) WITH (partitioning = ARRAY['part'], max_commit_retry = 0)")) {
+            String tableName = testTable.getName();
+            assertUpdate("INSERT INTO " + tableName + " VALUES (1, 'a')", 1);
+            writeEqualityDeleteForId2(tableName, Optional.of("b"));
+
+            BaseTable table = loadTable(tableName);
+            AtomicInteger commitAttempts = new AtomicInteger();
+            TableOperations operations = runBeforeFirstCommit(
+                    table.operations(),
+                    commitAttempts,
+                    () -> assertUpdate("INSERT INTO " + tableName + " VALUES (2, 'b')", 1));
+            assertThat(removeDanglingDeletes(new BaseTable(operations, table.name()), SESSION, newDirectExecutorService())).isEqualTo(1);
+
+            assertThat(commitAttempts).hasValue(2);
+            assertThat(query("SELECT * FROM " + tableName)).matches("VALUES (1, VARCHAR 'a'), (2, VARCHAR 'b')");
+            assertThat(getDeleteFiles(tableName)).isEmpty();
+        }
+    }
+
+    private void writeEqualityDeleteForId2(String tableName, Optional<String> partition)
+            throws Exception
+    {
+        Table icebergTable = loadTable(tableName);
+        writeEqualityDeleteForTable(
+                icebergTable,
+                fileSystemFactory,
+                Optional.of(icebergTable.spec()),
+                partition.map(value -> new PartitionData(new Object[] {value})),
+                ImmutableMap.of("id", 2),
+                Optional.empty());
     }
 
     @Test
@@ -2862,5 +3047,31 @@ public class TestIcebergV2
         return computeActual(format("SELECT file_path FROM \"%s$files\" WHERE content = %d", tableName, FileContent.DATA.id())).getOnlyColumn()
                 .map(String.class::cast)
                 .collect(toImmutableList());
+    }
+
+    private List<String> getDeleteFiles(String tableName)
+    {
+        return computeActual("SELECT file_path FROM \"" + tableName + "$files\" WHERE content != " + FileContent.DATA.id()).getOnlyColumn()
+                .map(String.class::cast)
+                .collect(toImmutableList());
+    }
+
+    /**
+     * Runs an action just before the first commit, when the commit has already been validated.
+     */
+    private static TableOperations runBeforeFirstCommit(TableOperations delegate, AtomicInteger commitAttempts, Runnable action)
+    {
+        return newProxy(TableOperations.class, (_, method, args) -> {
+            if (method.getName().equals("commit") && commitAttempts.incrementAndGet() == 1) {
+                action.run();
+            }
+            try {
+                return method.invoke(delegate, args);
+            }
+            catch (InvocationTargetException e) {
+                // Iceberg handles commit failures by exception type
+                throw e.getCause();
+            }
+        });
     }
 }

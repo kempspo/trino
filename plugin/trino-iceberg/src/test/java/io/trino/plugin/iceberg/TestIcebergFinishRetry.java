@@ -14,6 +14,7 @@
 package io.trino.plugin.iceberg;
 
 import com.google.common.collect.ImmutableMap;
+import io.trino.Session;
 import io.trino.execution.QueryInfo;
 import io.trino.filesystem.FileIterator;
 import io.trino.filesystem.Location;
@@ -30,6 +31,7 @@ import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.QueryRunner.MaterializedResultWithPlan;
 import io.trino.testing.services.junit.SequentialMethods;
+import org.apache.iceberg.BaseTable;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 
@@ -40,11 +42,18 @@ import java.time.Instant;
 import java.util.Collection;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.inject.multibindings.MapBinder.newMapBinder;
+import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_COMMIT_ERROR;
+import static io.trino.plugin.iceberg.IcebergTestUtils.getFileSystemFactory;
+import static io.trino.plugin.iceberg.IcebergTestUtils.getHiveMetastore;
+import static io.trino.plugin.iceberg.IcebergTestUtils.loadTable;
+import static io.trino.plugin.iceberg.util.EqualityDeleteUtils.writeEqualityDeleteForTable;
 import static io.trino.testing.TestingNames.randomNameSuffix;
+import static java.lang.Math.max;
 import static java.nio.file.Files.createTempDirectory;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
@@ -60,9 +69,12 @@ final class TestIcebergFinishRetry
     private static final String FLAKY_SCHEME = "flaky";
     private static final String STATISTICS_FILE = ".stats";
     private static final String DELETION_VECTOR_FILE = ".puffin";
+    private static final String METADATA_FILE = ".metadata.json";
 
     // Suffix of the next output file whose write fails, cleared once it has failed
     private final AtomicReference<String> fileSuffixToFail = new AtomicReference<>();
+    // Number of matching files to write successfully before the failure
+    private final AtomicInteger writesBeforeFailure = new AtomicInteger();
 
     @Override
     protected QueryRunner createQueryRunner()
@@ -143,13 +155,13 @@ final class TestIcebergFinishRetry
             assertUpdate("INSERT INTO " + tableName + " VALUES 1, 2, 3", 3);
             assertUpdate("INSERT INTO " + tableName + " VALUES 4, 5, 6", 3);
             assertUpdate("ANALYZE " + tableName);
-            Set<String> filesBeforeOptimize = dataFiles(tableName);
+            Set<String> filesBeforeOptimize = files(tableName);
             assertThat(filesBeforeOptimize).hasSize(2);
 
             assertRetried("ALTER TABLE " + tableName + " EXECUTE optimize", STATISTICS_FILE);
 
             assertThat(query("SELECT x FROM " + tableName)).matches("VALUES 1, 2, 3, 4, 5, 6");
-            assertThat(dataFiles(tableName)).doesNotContainAnyElementsOf(filesBeforeOptimize);
+            assertThat(files(tableName)).doesNotContainAnyElementsOf(filesBeforeOptimize);
             assertThat(computeScalar("SELECT count(*) FROM \"" + tableName + "$snapshots\"")).isEqualTo(4L);
         }
         finally {
@@ -194,6 +206,62 @@ final class TestIcebergFinishRetry
         }
     }
 
+    @Test
+    void testOptimizeWithDanglingDeletesRemovalFailure()
+            throws Exception
+    {
+        String tableName = "test_finish_retry_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE " + tableName + " (id integer, part varchar) WITH (partitioning = ARRAY['part'], " + flakyLocation(tableName) + ")");
+        try {
+            assertUpdate("INSERT INTO " + tableName + " VALUES (1, 'a')", 1);
+            // The equality delete is in a partition without data files, so it does not apply to any of them
+            TrinoFileSystemFactory fileSystemFactory = getFileSystemFactory(getQueryRunner());
+            BaseTable table = loadTable(tableName, getHiveMetastore(getQueryRunner()), fileSystemFactory, "hive", "tpch");
+            writeEqualityDeleteForTable(
+                    table,
+                    fileSystemFactory,
+                    Optional.of(table.spec()),
+                    Optional.of(new PartitionData(new Object[] {"b"})),
+                    ImmutableMap.of("id", 2),
+                    Optional.empty());
+            Set<String> dataAndDeleteFiles = files(tableName);
+            assertThat(dataAndDeleteFiles).hasSize(2);
+
+            // The statement fails when the removal is all it had to do
+            fileSuffixToFail.set(METADATA_FILE);
+            assertThat(query("ALTER TABLE " + tableName + " EXECUTE optimize (remove_dangling_deletes => true)"))
+                    .failure()
+                    .hasErrorCode(ICEBERG_COMMIT_ERROR)
+                    .hasMessageContaining("Failed to remove dangling delete files");
+            assertThat(fileSuffixToFail.get()).isNull();
+            assertThat(query("SELECT * FROM " + tableName)).matches("VALUES (1, VARCHAR 'a')");
+            assertThat(files(tableName)).isEqualTo(dataAndDeleteFiles);
+            assertThat(computeScalar("SELECT count(*) FROM \"" + tableName + "$snapshots\"")).isEqualTo(3L);
+
+            // The statement succeeds when data files were rewritten before the removal failed
+            assertUpdate("INSERT INTO " + tableName + " VALUES (3, 'c')", 1);
+            assertUpdate("INSERT INTO " + tableName + " VALUES (4, 'c')", 1);
+            assertThat(files(tableName)).hasSize(4);
+            // The rewrite commits the first metadata file, and the removal of dangling deletes the second one
+            writesBeforeFailure.set(1);
+            fileSuffixToFail.set(METADATA_FILE);
+            assertUpdate(
+                    Session.builder(getSession())
+                            .setSystemProperty("task_min_writer_count", "1")
+                            .build(),
+                    "ALTER TABLE " + tableName + " EXECUTE optimize (remove_dangling_deletes => true)",
+                    "VALUES ('rewritten_data_files_count', 2), ('removed_delete_files_count', 0), ('added_data_files_count', 1)");
+            assertThat(fileSuffixToFail.get()).isNull();
+            assertThat(query("SELECT * FROM " + tableName)).matches("VALUES (1, VARCHAR 'a'), (3, VARCHAR 'c'), (4, VARCHAR 'c')");
+            assertThat(files(tableName))
+                    .hasSize(3)
+                    .containsAll(dataAndDeleteFiles);
+        }
+        finally {
+            assertUpdate("DROP TABLE " + tableName);
+        }
+    }
+
     private String createFlakyTable()
     {
         return createFlakyTable(2);
@@ -212,7 +280,7 @@ final class TestIcebergFinishRetry
         return "location = '" + FLAKY_SCHEME + ":///finish_retry/" + tableName + "'";
     }
 
-    private Set<String> dataFiles(String tableName)
+    private Set<String> files(String tableName)
     {
         return computeActual("SELECT file_path FROM \"" + tableName + "$files\"").getOnlyColumnAsSet().stream()
                 .map(String.class::cast)
@@ -261,7 +329,7 @@ final class TestIcebergFinishRetry
         public TrinoOutputFile newOutputFile(Location location)
         {
             String suffix = fileSuffixToFail.get();
-            if (suffix != null && location.path().endsWith(suffix) && fileSuffixToFail.compareAndSet(suffix, null)) {
+            if (suffix != null && location.path().endsWith(suffix) && writesBeforeFailure.getAndUpdate(count -> max(count - 1, 0)) == 0 && fileSuffixToFail.compareAndSet(suffix, null)) {
                 return new FailingOutputFile(location);
             }
             return delegate.newOutputFile(toLocal(location));

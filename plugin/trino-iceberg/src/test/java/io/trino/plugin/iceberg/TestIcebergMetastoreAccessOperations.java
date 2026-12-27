@@ -693,11 +693,26 @@ public class TestIcebergMetastoreAccessOperations
     {
         assertUpdate("CREATE TABLE test_optimize (data integer, part integer)");
         assertUpdate("INSERT INTO test_optimize VALUES (1, 10)", 1);
+
+        // No data files to rewrite and no delete files to remove
+        assertMetastoreInvocations("ALTER TABLE test_optimize EXECUTE optimize (remove_dangling_deletes => true)",
+                ImmutableMultiset.<MetastoreMethod>builder()
+                        .addCopies(GET_TABLE, 2)
+                        .build());
+
         assertUpdate("INSERT INTO test_optimize VALUES (2, 20)", 1);
 
         assertMetastoreInvocations("ALTER TABLE test_optimize EXECUTE optimize",
                 ImmutableMultiset.<MetastoreMethod>builder()
                         .addCopies(GET_TABLE, 2)
+                        .add(REPLACE_TABLE)
+                        .build());
+
+        assertUpdate("INSERT INTO test_optimize VALUES (3, 30)", 1);
+        // The table is refreshed once more after the rewrite, but not replaced again
+        assertMetastoreInvocations("ALTER TABLE test_optimize EXECUTE optimize (remove_dangling_deletes => true)",
+                ImmutableMultiset.<MetastoreMethod>builder()
+                        .addCopies(GET_TABLE, 3)
                         .add(REPLACE_TABLE)
                         .build());
     }
